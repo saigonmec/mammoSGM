@@ -27,44 +27,63 @@ def unwrap(model: nn.Module) -> nn.Module:
     return model.module if isinstance(model, nn.DataParallel) else model
 
 
+AMP_DTYPE = torch.bfloat16  # fp16 overflows (65504) inside ConvNeXt-V2's GRN once activations grow; bf16 has fp32's range
+
+
 def _autocast(device: torch.device, enabled: bool):
-    return torch.autocast(device_type=device.type, dtype=torch.float16, enabled=enabled and device.type == "cuda")
+    return torch.autocast(device_type=device.type, dtype=AMP_DTYPE, enabled=enabled and device.type == "cuda")
 
 
-def train_one_epoch(model, loader, criterion, optimizer, device, scaler=None, use_amp=False, grad_clip=None, desc=""):
+def train_one_epoch(model, loader, criterion, optimizer, device, scaler=None, use_amp=False, grad_clip=None, desc="",
+                    grad_accum=1):
+    """grad_accum > 1: every batch is split into `grad_accum` micro-batches whose gradients are summed (each loss is
+    weighted by its share of the batch) before ONE optimizer step. With sample-wise normalisation only (LayerNorm; no
+    BatchNorm) and a mean-reduced loss this equals the full-batch step; it only saves activation memory."""
     model.train()
     # models with auxiliary heads (V4a) declare {aux key: weight}; the loss then also trains every branch alone
     aux_w = getattr(unwrap(model), "aux_loss_weights", None) or {}
     running, correct, total, skipped = 0.0, 0, 0, 0
+    accum = max(1, int(grad_accum))
     for images, labels in tqdm(loader, desc=desc, leave=False, disable=not sys.stderr.isatty()):
         images = images.to(device, non_blocking=True)
         labels = labels.to(device, non_blocking=True)
         optimizer.zero_grad(set_to_none=True)
-        with _autocast(device, use_amp):  # exactly ONE forward per step
-            out = model(images, return_aux=True) if aux_w else model(images)
-        logits, aux = out if aux_w else (out, None)
-        main_loss = criterion(logits.float(), labels)
-        loss = main_loss
-        for key, w in aux_w.items():
-            loss = loss + w * criterion(aux[key].float(), labels)
-        if not torch.isfinite(loss):
+        bs = labels.size(0)
+        finite, main_sum, n_correct = True, 0.0, 0
+        for im, lb in zip(images.chunk(accum), labels.chunk(accum)):  # accum == 1: one chunk = the whole batch
+            with _autocast(device, use_amp):  # exactly ONE forward per micro-batch
+                out = model(im, return_aux=True) if aux_w else model(im)
+            logits, aux = out if aux_w else (out, None)
+            main_loss = criterion(logits.float(), lb)
+            loss = main_loss
+            for key, w in aux_w.items():
+                loss = loss + w * criterion(aux[key].float(), lb)
+            if not torch.isfinite(loss):
+                finite = False
+                break
+            share = loss * (lb.size(0) / bs) if accum > 1 else loss
+            if scaler is not None and scaler.is_enabled():
+                scaler.scale(share).backward()
+            else:
+                share.backward()
+            main_sum += main_loss.item() * lb.size(0)
+            n_correct += (logits.argmax(1) == lb).sum().item()
+        if not finite:
             skipped += 1
+            optimizer.zero_grad(set_to_none=True)
             continue
         if scaler is not None and scaler.is_enabled():
-            scaler.scale(loss).backward()
             if grad_clip:
                 scaler.unscale_(optimizer)
                 nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             scaler.step(optimizer)
             scaler.update()
         else:
-            loss.backward()
             if grad_clip:
                 nn.utils.clip_grad_norm_(model.parameters(), grad_clip)
             optimizer.step()
-        bs = labels.size(0)
-        running += main_loss.item() * bs  # logged loss = the main (fusion) loss, comparable with the val loss
-        correct += (logits.argmax(1) == labels).sum().item()
+        running += main_sum  # logged loss = the main (fusion) loss, comparable with the val loss
+        correct += n_correct
         total += bs
     if skipped:
         print(f"[WARN] skipped {skipped} batch(es) with non-finite loss")
@@ -185,6 +204,7 @@ def train_model(
     warmup_epochs=5,
     lr_patience=20,
     grad_clip=None,
+    grad_accum=1,
     min_lr=1e-6,
     backbone_lr_mult=1.0,
 ):
@@ -199,7 +219,8 @@ def train_model(
         optimizer, mode="min", factor=0.5, patience=lr_patience, min_lr=min_lr
     )
     use_amp = bool(use_amp and device.type == "cuda")
-    scaler = torch.amp.GradScaler("cuda", enabled=use_amp) if device.type == "cuda" else None
+    # loss scaling is only needed for fp16 (bf16 has the fp32 exponent range)
+    scaler = torch.amp.GradScaler("cuda", enabled=use_amp and AMP_DTYPE == torch.float16) if device.type == "cuda" else None
     print(f"Device: {device} | AMP: {use_amp} | epochs: {num_epochs} | monitor: val {monitor} | patience: {patience}")
 
     columns = ["epoch", "lr", "train_loss", "train_acc", "val_loss", "val_acc", "val_auc",
@@ -217,7 +238,7 @@ def train_model(
 
             tr_loss, tr_acc = train_one_epoch(
                 model, train_loader, criterion, optimizer, device, scaler, use_amp, grad_clip,
-                desc=f"epoch {epoch}/{num_epochs}",
+                desc=f"epoch {epoch}/{num_epochs}", grad_accum=grad_accum,
             )
             m, _, _ = evaluate(model, val_loader, device, num_classes, use_amp)
             score, used = monitor_score(m, monitor, num_classes)
