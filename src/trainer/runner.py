@@ -31,7 +31,7 @@ DEFAULTS = dict(
     target_column="cancer", pretrained_model_path=None, patience=50, loss_type="ce",
     balance="sampler", val_ratio=0.1, group_column=None, monitor="auc", seed=42,
     num_workers=None, amp=True, pretrained=True, multi_gpu=True, run_name=None, overwrite=False,
-    warmup_epochs=5, lr_patience=20, grad_clip=None, device=None, legacy_preprocess=False,
+    warmup_epochs=5, lr_patience=20, grad_clip=None, grad_accum=1, device=None, legacy_preprocess=False,
     # patch / MIL only
     num_patches=3, overlap_ratio=0.2, local_scale=1.0, rotate_landscape=True, fusion="fuse",
     # mil_v4a only
@@ -70,6 +70,7 @@ def build_parser(kind: str) -> argparse.ArgumentParser:
     p.add_argument("--warmup_epochs", type=int)
     p.add_argument("--lr_patience", type=int)
     p.add_argument("--grad_clip", type=float)
+    p.add_argument("--grad_accum", type=int, help="micro-batches per optimizer step (memory only; LayerNorm models, see engines.train_one_epoch)")
     p.add_argument("--backbone_lr_mult", type=float, help="LR of the pretrained backbone = lr * this (MIL models)")
     p.add_argument("--device", help="cuda | cpu | cuda:1 ...")
     p.add_argument("--run_name")
@@ -242,7 +243,7 @@ def run_train(cfg: dict, kind: str, device: torch.device) -> dict:
         criterion=criterion, device=device, meta=meta, num_epochs=cfg["num_epochs"], lr=cfg["lr"],
         weight_decay=cfg["weight_decay"], use_amp=cfg["amp"], patience=cfg["patience"],
         monitor=cfg["monitor"], warmup_epochs=cfg["warmup_epochs"], lr_patience=cfg["lr_patience"],
-        grad_clip=cfg["grad_clip"], backbone_lr_mult=cfg["backbone_lr_mult"],
+        grad_clip=cfg["grad_clip"], grad_accum=cfg["grad_accum"], backbone_lr_mult=cfg["backbone_lr_mult"],
     )
     if not os.path.exists(result["best_path"]):
         raise RuntimeError("training produced no checkpoint (num_epochs=0?)")
